@@ -36,6 +36,10 @@ void clean_low_latency_buffer(int* clean_0, int num_clean_int_0,
                   clean_0, num_clean_int_0, clean_1, num_clean_int_1);
 }
 
+// __launch_bounds__(maxThreadsPerBlock, minBlocksPerSM)
+// 第二个参数含义：编译器在分配寄存器时，至少要让一个这样的 block 可以同时驻留在一个 SM 上，可能会需要压缩一下每个thread可以使用的寄存器数量
+// “我向编译器保证，实际运行的时候最多会用 maxThreadsPerBlock 启动这个 kernel。编译器你计算每个线程可用的寄存器数量的时候，别把寄存器用到连一个 minBlocksPerSM个block 都放不进一个 SM 的程度。”
+
 template <bool kUseFP8, int kNumWarpGroups, int kNumWarpsPerGroup, int kHidden>
 __global__ __launch_bounds__(kNumWarpGroups * kNumWarpsPerGroup * 32, 1) void
 dispatch(void* packed_recv_x, float* packed_recv_x_scales,
@@ -48,10 +52,12 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
          int num_tokens, int num_max_dispatch_tokens_per_rank,
          int num_topk, int num_experts, int rank, int num_ranks,
          int phases) {
+        // 每个专家被一个warp group负责，warp group的数量保证所有专家能在一轮内完成（SM数量足够，即比如有288个专家，H20有78个SM，那每个SM至少要负责288/78=3.69->4个专家），所以我们可以设置kNumWarpGroups=4，然后每个SM里面最多32个warps，所以每个kNumWarpsPerGroup就可以设置成8
     const auto sm_id = static_cast<int>(blockIdx.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
     const auto warp_id = thread_id / 32, lane_id = get_lane_id();
     const auto num_sms = static_cast<int>(gridDim.x);
+    // 一个SM里面的warp数量
     const auto num_warps = kNumWarpGroups * kNumWarpsPerGroup;
     const auto num_local_experts = num_experts / num_ranks;
     const auto warp_group_id = warp_id / kNumWarpsPerGroup;
@@ -87,6 +93,7 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
         EP_DEVICE_ASSERT(kHidden % kNumElemsPerRead == 0);
         EP_STATIC_ASSERT(kNumElemsPerRead * 32 % kNumPerChannels == 0, "Invalid vectorization");
         const auto num_threads = (num_warps - 1) * 32;
+        // 一个 token 的 7168 维 BF16 数据，如果用 int4（16字节对齐）向量化读写，需要 896 次操作
         const size_t hidden_bf16_int4 = kHidden / kNumElemsPerRead;
 
         for (int token_idx = sm_id; token_idx < num_tokens; token_idx += num_sms) {
@@ -215,6 +222,7 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
         // Wait local sends issued and send expert counts
         while (ld_acquire_global(atomic_finish_counter_per_expert + responsible_expert_idx) != FINISHED_SUM_TAG * 2);
         if (dst_rank != rank) {
+            // 如果不用-num_tokens_sent - 1，没法区分"还没发"（0）和"发了但 0 个 token"（也是 0）
             nvshmemi_ibgda_amo_nonfetch_add(rdma_recv_count + dst_expert_local_idx * num_ranks + rank, -num_tokens_sent - 1, dst_rank, dst_expert_local_idx);
         } else {
             st_na_release(rdma_recv_count + dst_expert_local_idx * num_ranks + rank, -num_tokens_sent - 1);
@@ -225,6 +233,7 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
         atomic_finish_counter_per_expert[responsible_expert_idx] = 0;
 
         // Clean `packed_recv_count`
+        // 其实就是找到刚才分配好的员工里面，恰好负责的序号是0~local_expert_id-1的，让他们帮忙清空一下本地的packed_recv_count，这是用于统计每个local expert收了多少token，做一个初始化，供后面recv用
         if (dst_rank == 0)
             packed_recv_count[dst_expert_local_idx] = 0;
     }
@@ -270,7 +279,8 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
         asm volatile("bar.sync %0, %1;" :: "r"(warp_group_id + 2), "r"(kNumWarpsPerGroup * 32));
         num_recv_tokens = shared_num_recv_tokens[warp_group_id];
         recv_token_begin_idx = shared_recv_token_begin_idx[warp_group_id];
-
+        // num_recv_tokens：例如expert 0 从 rank 3 收到了 12 个 token (num_recv_tokens=12)
+        // 然后这个负责的warp group来一起搬运这12个token
         // Copy tokens
         EP_DEVICE_ASSERT(num_scales <= 64);
         for (int i = sub_warp_id; i < num_recv_tokens; i += kNumWarpsPerGroup) {

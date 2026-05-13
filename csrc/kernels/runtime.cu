@@ -48,6 +48,10 @@ int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks
     nvshmemx_set_attr_uniqueid_args(rank, num_ranks, &root_unique_id, &attr);
     nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr);
 
+    /**
+     * 低延迟模式下**全部 32 个 rank 共用一个 NVSHMEM TEAM_WORLD**，但跨机通信的真正目标是**同一 GPU 位置、不同机器**的 rank 之间。
+    有了 `cpu_rdma_team`，可以把 32 人范围的 `nvshmem_barrier_all()` 缩小到只涉及 4 个同位置 GPU 的 `nvshmem_team_barrier(cpu_rdma_team)`，**减少了不必要的同步等待**。
+     */
     // Create sub-RDMA teams
     // NOTES: if `num_ranks <= NUM_MAX_NVL_PEERS` then only low-latency kernels are used
     if (low_latency_mode and num_ranks > NUM_MAX_NVL_PEERS) {
@@ -59,6 +63,23 @@ int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks
     }
 
     // TODO: we still use `nvshmem_barrier` under IBRC mode, which should be switch to IBGDA mode later
+    /**
+     * 
+    IBRC（CPU 侧）
+    rank 0 GPU kernel:  数据写完了，发信号告诉 CPU
+    rank 0 CPU:         收到 → 通过 InfiniBand 网卡发消息给其他 rank 的 CPU
+    rank 1 CPU:         收到 rank 0 的消息 → 再回传给自己的 GPU 等待确认
+    所有 CPU 互相确认后:
+    各自通知 GPU → kernel 可以继续跑了
+    每一步都要 CPU←→GPU 来回通信。
+
+    IBGDA（GPU 侧）
+    rank 0 GPU kernel:  nvshmem_barrier_all()
+       → 直接对 rank 1/2/3 的 GPU 内存做 RDMA atomic 操作
+       → 检测所有人的 atomic 都到齐了
+       → kernel 继续跑，CPU 全程不参与
+     */
+    // 如果切换到IBGDA模式，会自动使用GPU侧的同步，但目前这个barrier有bug，所以先强制把IBGDA功能关掉，然后再barrier，走的就是CPU侧的同步了
     nvshmemi_device_host_state_t* dev_state_ptr = nullptr;
     CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&dev_state_ptr), nvshmemi_device_state_d));
 

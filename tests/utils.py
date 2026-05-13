@@ -8,22 +8,30 @@ from typing import Optional
 
 def init_dist(local_rank: int, num_local_ranks: int):
     # NOTES: you may rewrite this function with your own cluster settings
+    # ip 和 port是pytorch分布式训练的rendezvous集合点地址，所有机器上的所有进程（如果4*8就是32个进程）都通过TCP连接这个ip:port来互相发现、交换网卡信息和建立 NCCL 通信拓扑。只有 rank 0（机器 0 的 GPU 0）开这个端口监听，其他 rank 连过来。
     ip = os.getenv('MASTER_ADDR', '127.0.0.1')
     port = int(os.getenv('MASTER_PORT', '8361'))
-    num_nodes = int(os.getenv('WORLD_SIZE', 1))
-    node_rank = int(os.getenv('RANK', 0))
+    num_nodes = int(os.getenv('WORLD_SIZE', 1)) # 如果一共是4台机器，就在外面把环境变量设成4（4台服务器）
+    node_rank = int(os.getenv('RANK', 0)) # 每台服务器自己的编号，在外面自己设置环境变量
     assert (num_local_ranks < 8 and num_nodes == 1) or num_local_ranks == 8
 
+    # 创建 32 个进程之间的通信组。进程通过 TCP 互相发现、确认彼此的存在。
     dist.init_process_group(
         backend='nccl',
         init_method=f'tcp://{ip}:{port}',
         world_size=num_nodes * num_local_ranks,
         rank=node_rank * num_local_ranks + local_rank
     )
+    # 后续创建的 tensor 默认类型为 BF16
     torch.set_default_dtype(torch.bfloat16)
+    # 后续创建的 tensor 默认在 GPU 上
     torch.set_default_device('cuda')
+    # 进程绑定到指定 GPU（进程i → GPU i）
     torch.cuda.set_device(local_rank)
 
+    # dist.get_rank()：全局的rank号（0~31）
+    # dist.get_world_size()：全局总进程数
+    # dist.new_group(list(range(num_local_ranks * num_nodes)))：包含所有32个rank的NCCL process group
     return dist.get_rank(), dist.get_world_size(), dist.new_group(list(range(num_local_ranks * num_nodes)))
 
 

@@ -57,10 +57,13 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
 
     // Create 32 MiB workspace
     CUDA_CHECK(cudaMalloc(&workspace, NUM_WORKSPACE_BYTES));
+    // 在comm_stream这个CUDA流上异步执行，不阻塞CPU，GPU自己清零
     CUDA_CHECK(cudaMemsetAsync(workspace, 0, NUM_WORKSPACE_BYTES, comm_stream));
 
+    // 下面这一堆counter，LL模式不用，normal用
     // MoE counter
     CUDA_CHECK(cudaMallocHost(&moe_recv_counter, sizeof(int64_t), cudaHostAllocMapped));
+    //                              ↑ CPU 端指针                        ↑ 这个 flag 让这块内存同时可被 GPU 直接访问
     CUDA_CHECK(cudaHostGetDevicePointer(&moe_recv_counter_mapped, const_cast<int*>(moe_recv_counter), 0));
     *moe_recv_counter = -1;
 
@@ -197,10 +200,21 @@ void Buffer::sync(const std::vector<int> &device_ids,
         std::memcpy(root_unique_id.data(), root_unique_id_str.c_str(), root_unique_id_opt->size());
         auto nvshmem_rank = low_latency_mode ? rank : rdma_rank;
         auto num_nvshmem_ranks = low_latency_mode ? num_ranks : num_rdma_ranks;
+        // 在内部调用 nvshmemx_init_attr()，把 32 个进程编入同一个 NVSHMEM 团队。之后每个 rank 有一个编队内的编号（nvshmem_my_pe()）
         EP_HOST_ASSERT(nvshmem_rank == internode::init(root_unique_id, nvshmem_rank, num_nvshmem_ranks, low_latency_mode));
         internode::barrier();
 
         // Allocate
+        /**
+         * 非对称（cudaMalloc）：
+rank 0: buf 在地址 0x7f_0000_0000
+rank 1: buf 在地址 0x7f_4000_0000    ← 不一样！
+rank 0 想 RDMA 写 rank 1 的 buf → 必须先交换地址 → 多一步元信息同步
+对称（nvshmem_align）：
+rank 0: buf 在偏移量 offset = 0x1000（相对对称堆基址）
+rank 1: buf 在偏移量 offset = 0x1000  ← 完全一样！
+rank 0 想 RDMA 写 rank 1 → 直接用 (rank=1, offset=0x1000) 即可，无需交换
+         */
         rdma_buffer_ptr = internode::alloc(num_rdma_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
 
         // Clean buffer (mainly for low-latency mode)
@@ -1036,6 +1050,10 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto buffer = layout.buffers[low_latency_buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
 
+    /* 当前计算流 (compute_stream):  构造 x, topk_idx 等 → ...
+        通信流 (comm_stream):         做 dispatch/combine 的 RDMA
+        计算流的输出（x, topk_idx）是通信流的输入。如果不等计算流完成就启动 dispatch kernel，可能读到还没算完的数据。
+    */
     // Wait previous tasks to be finished
     // NOTES: the hook mode will always use the default stream
     auto compute_stream = at::cuda::getCurrentCUDAStream();
@@ -1061,7 +1079,12 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr<float>();
     }
 
+    /*
+    低延迟模式下有两套 buffer（buffers[0] 和 buffers[1]），轮换。当前用 buffers[0] 时，next_buffer = buffers[1]。buffer1 上次用过后 counter 还残留着旧值（比如 5、12 等），下一次用必须以 0 开始计数。
+    kernel 在当前 dispatch/combine 执行过程中顺便把下一轮 buffer 的信号区清零——零延迟初始化，不在下次使用前单独做。
+    */
     // Kernel launch
+    // 返回 next_clean_meta(指针, 288) —— 即"零序列化缓冲区"的起始地址和要清零的 int 个数
     auto next_clean_meta = next_buffer.clean_meta();
     auto launcher = [=](int phases) {
         internode_ll::dispatch(packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,

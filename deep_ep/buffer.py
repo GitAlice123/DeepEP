@@ -59,6 +59,13 @@ class Buffer:
         dist.all_gather_object(device_ids, local_device_id, group)
 
         # Synchronize IPC handles
+        # 用于normal kernel,用于同一机器内nvlink传输
+        # 每个进程在自己的 GPU 上分配 NVLink buffer,
+        # 每个进程生成自己 buffer 的 IPC handle (64 字节门牌号)
+        # 通过 NCCL all_gather_object 交换 8 个 handle
+        # 每个进程用其他 7 个 handle → cudaIpcOpenMemHandle → 拿到远程 buffer 的本地指针
+        # A: cudaIpcGetMemHandle(&handle_A, buf_A) 
+        # B: cudaIpcOpenMemHandle(&buf_B, handle_A),buf_B 指向的和 buf_A 是同一块物理显存
         ipc_handles = [None, ] * self.group_size
         local_ipc_handle = self.runtime.get_local_ipc_handle()
         dist.all_gather_object(ipc_handles, local_ipc_handle, group)

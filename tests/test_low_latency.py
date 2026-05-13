@@ -19,6 +19,8 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
     rank_offset = 128
     assert num_ranks - rank_offset < 257, 'Too many ranks (exceeding test precision limit)'
 
+    # 为什么信息要冗余这么多？
+    # 因为 BF16 存整数精度有限（超 256 就会出错），小数字没有误差。128 个复制可以**容错**——dispatch/combine 过程中即使个别元素算错，128 列都一致的概率极低，能可靠检出 bug。
     x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * (rank - rank_offset)
     x[:, -128:] = torch.arange(num_tokens, device='cuda').to(torch.bfloat16).view(-1, 1)
     scores = torch.randn((num_tokens, num_experts), dtype=torch.float32, device='cuda').abs() + 1
@@ -35,17 +37,21 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
     for return_recv_hook in (False, True):
         for dispatch_use_fp8 in (False, True):
             num_times += 1
+            # 目的：偶数次测试发两次，验证 double buffering 轮换机制（第一次用 buffers[0]，第二次用 buffers[1]）
+            # 注意一个问题，dispatch调用完，只是把token都发给了各个专家，还没开始算呢，然后要模拟算一下，再传给combine让他发回去
             for i in range((num_times % 2) + 1):
                 packed_recv_x, packed_recv_count, handle, event, hook = \
                     buffer.low_latency_dispatch(x, topk_idx, num_tokens, num_experts, use_fp8=dispatch_use_fp8,
                                                 async_finish=not return_recv_hook, return_recv_hook=return_recv_hook)
                 hook() if return_recv_hook else event.current_stream_wait()
             packed_recv_x = (packed_recv_x[0], packed_recv_x[1].contiguous()) if dispatch_use_fp8 else packed_recv_x
+            # 理论上是专家计算完再给combine，这里进行模拟，没有真的gemm，就是转成BF16然后准备喂给combine
             simulated_gemm_x = per_token_cast_back(packed_recv_x[0].view(-1, hidden), packed_recv_x[1].view(-1, hidden // 128)).view(packed_recv_x[0].shape) \
                 if dispatch_use_fp8 else packed_recv_x.clone()
             all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk), dtype=topk_idx.dtype, device='cuda')
             dist.all_gather_into_tensor(all_topk_idx, topk_idx, group=group)
             for i in range(num_local_experts if do_check else 0):
+                # expert_id是全局的expert_id，这个循环里面是处理每一个本地专家收到的东西
                 expert_id = rank * num_local_experts + i
                 recv_x = per_token_cast_back(packed_recv_x[0][i], packed_recv_x[1][i]) if dispatch_use_fp8 else packed_recv_x[i]
                 recv_count, recv_src_info, recv_layout_range = packed_recv_count[i], handle[0][i], handle[1][i]
@@ -74,6 +80,7 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
 
             # Check combine correctness
             for zero_copy in (False, True):
+                # 如果开zero_copy模式，就是要自己手动把simulated_gemm_x拷贝到combine的RDMA send buffer里
                 if zero_copy:
                     buffer.get_next_low_latency_combine_buffer(handle)[:, :, :] = simulated_gemm_x
                 out = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
@@ -104,6 +111,7 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
         mat_0 @ mat_1
         hook()
 
+    # async_finish控制是否会等待流完成再返回，这里async_finish固定为False，表示不管hook开没开，里面一定会等待流完成再返回
     # noinspection PyShadowingNames
     def test_func(zero_copy: bool, return_recv_hook: bool):
         recv_x, recv_count, handle, event, hook = \
@@ -117,6 +125,7 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
         large_gemm_with_hook(hook) if return_recv_hook else None
 
     # Calculate bandwidth
+    # 总发送量就是单个token要发的大小*发送的总token数
     num_fp8_bytes, num_bf16_bytes = (hidden + hidden / 128 * 4 + 16), hidden * 2
     num_dispatch_comm_bytes, num_combine_comm_bytes = 0, 0
     for i in range(num_tokens):
@@ -147,12 +156,17 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
 
 # noinspection PyUnboundLocalVariable
 def test_loop(local_rank: int, num_local_ranks: int):
+    # rank：全局编号，0..31
+    # num_ranks：全局rank总数，32
+    # group：全局nccl process group
     rank, num_ranks, group = init_dist(local_rank, num_local_ranks)
     num_tokens, hidden, num_topk, num_experts = 128, 7168, 8, 288
 
+    # 计算rdma buffer需要的bytes大小，只计算，不开辟
     num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(num_tokens, hidden, num_ranks, num_experts)
     if local_rank == 0:
         print(f'Allocating buffer size: {num_rdma_bytes / 1e6} MB ...', flush=True)
+    # 初始化communication buffer
     buffer = deep_ep.Buffer(group, num_rdma_bytes=num_rdma_bytes, low_latency_mode=True,
                             num_qps_per_rank=num_experts // num_ranks)
     test_main(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer, seed=1)
@@ -169,4 +183,11 @@ def test_loop(local_rank: int, num_local_ranks: int):
 if __name__ == '__main__':
     # TODO: you may modify NUMA binding for less CPU overhead
     num_processes = 8
+    # spawn在本地机器上fork出8个子进程，每个进程分别调用test_loop
+
+    # torch.multiprocessing.spawn 的签名是：
+    # spawn(fn, args=(), nprocs=1)
+    # 它的工作方式是：对 i = 0, 1, ..., nprocs-1，分别启动一个子进程，调用：
+    # fn(i, *args)
+    # 所以这个代码里面num_processes(8)就被当做后面的参数传了进去
     torch.multiprocessing.spawn(test_loop, args=(num_processes,), nprocs=num_processes)
