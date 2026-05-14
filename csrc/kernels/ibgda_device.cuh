@@ -134,7 +134,9 @@ void ibgda_post_send(nvshmemi_ibgda_device_qp_t *qp, uint64_t new_prod_idx) {
     // Update `prod_idx` before ringing the doorbell, so that we know which index is needed in quiet/fence
     ibgda_lock_acquire(&mvars->post_send_lock);
 
+    // 取max是因为，不同warp写入WQE是乱的，然后ready_head的推进确实保证了一定按照一个连续的WQE写入空间推进，但是不保证post send的顺序（谁先拿锁），更新prod_idx就应该直接使用当前合法的最大的new_wqe_idx，前面的warp如果慢一点更新prod_idx，不会得到max，也就不用敲DB
     old_prod_idx = atomicMax(reinterpret_cast<unsigned long long int*>(&mvars->tx_wq.prod_idx), new_prod_idx);
+    // 只有把prod_idx推进的warp才ring DB
     if (new_prod_idx > old_prod_idx) {
         ibgda_update_dbr(qp, new_prod_idx);
         ibgda_ring_db(qp, new_prod_idx);
@@ -152,8 +154,10 @@ void ibgda_submit_requests(nvshmemi_ibgda_device_qp_t *qp, uint64_t base_wqe_idx
     // WQE writes must be finished first
     __threadfence();
 
+    // 等待预留了前面WQE slot的warp先完成写入他们前面的WQE，然后ready_head会被推进，直到推进到我要写入的base_wqe_idx之后，我就可以开始写了
     // Wait for prior WQE slots to be filled first
     auto *ready_idx = reinterpret_cast<unsigned long long int*>(&mvars->tx_wq.ready_head);
+    // 要等到ready_idx==base_wqe_idx才把ready_head改成new_wqe_idx
     while (atomicCAS(ready_idx, base_wqe_idx, new_wqe_idx) != base_wqe_idx);
 
     // Always post, not in batch

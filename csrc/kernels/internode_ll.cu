@@ -218,7 +218,8 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
         const auto dst_rank = responsible_expert_idx / num_local_experts;
         const auto dst_expert_local_idx = responsible_expert_idx % num_local_experts;
         const auto num_tokens_sent = shared_num_tokens_sent_per_expert[responsible_expert_idx - sm_id * kNumWarpGroups];
-
+        
+        // num_tokens_sent记录我这个rank节点给一个全局专家一共发送了多少个token
         // Wait local sends issued and send expert counts
         while (ld_acquire_global(atomic_finish_counter_per_expert + responsible_expert_idx) != FINISHED_SUM_TAG * 2);
         if (dst_rank != rank) {
@@ -400,8 +401,10 @@ combine(void* combined_x,
 
     // Issue IBGDA sends
     if (responsible_expert_idx < num_experts) {
+        // 刚才dispatch给我，等待收回数据的rank
         const auto dst_rank = responsible_expert_idx / num_local_experts;
         const auto local_expert_idx = responsible_expert_idx % num_local_experts;
+        // 我这个专家，即马上要发送combine数据的
         const auto global_expert_idx = rank * num_local_experts + local_expert_idx;
         const auto layout = __ldg(layout_range + local_expert_idx * num_ranks + dst_rank);
         const auto local_x = reinterpret_cast<const int4*>(x) +
@@ -441,6 +444,7 @@ combine(void* combined_x,
         if (sub_warp_id == 1 and lane_id == 0) {
             while (ld_acquire_global(atomic_clean_flag) == 0);
             if (dst_rank != rank) {
+                // 这个global_expert_idx是写到dispatch发送端的，直接让dispatch发送端知道全局的专家combine的发回情况
                 nvshmemi_ibgda_amo_nonfetch_add(rdma_recv_flag + global_expert_idx, 1, dst_rank, local_expert_idx);
             } else {
                 st_na_release(rdma_recv_flag + global_expert_idx, 1);
@@ -462,6 +466,15 @@ combine(void* combined_x,
             while (ld_acquire_sys_global(rdma_recv_flag + responsible_expert_idx) == 0);
     }
     cg::this_grid().sync();
+    /*
+    combine 时combine receiver的布局按 **全局 expert ID × token slot** 组织:(128是一个dispatch rank最多给一个global expert发送128个token)
+┌──────────────────────────────────────────────────────┐
+│ expert 0 (全局):  128 个 token slot, 每个 14336B       │
+│ expert 1 (全局):  128 个 token slot, 每个 14336B       │
+│ ...                                                  │
+│ expert 287 (全局): 128 个 token slot, 每个 14336B      │
+└──────────────────────────────────────────────────────┘
+    */
 
     // Reduce tokens with FP8 cast
     EP_DEVICE_ASSERT(num_topk <= 32 and hidden_bf16_int4 <= num_threads);
